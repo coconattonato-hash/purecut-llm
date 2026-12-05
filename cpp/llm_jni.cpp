@@ -25,8 +25,14 @@ static int32_t         g_batch = 512;
 static std::atomic<bool> g_cancel(false);
 static std::string     g_err;
 
+static std::string g_lastlog;
 static void quiet_log(enum ggml_log_level lvl, const char * text, void *) {
-    if (lvl >= GGML_LOG_LEVEL_ERROR) LOGE("%s", text);
+    if (lvl >= GGML_LOG_LEVEL_ERROR) {
+        LOGE("%s", text);
+        g_lastlog = text ? text : "";
+        while (!g_lastlog.empty() && (g_lastlog.back() == '\n' || g_lastlog.back() == ' ')) g_lastlog.pop_back();
+        if (g_lastlog.size() > 160) g_lastlog.resize(160);
+    }
 }
 
 static void do_free() {
@@ -88,6 +94,7 @@ JNIEXPORT jstring JNICALL Java_com_purecut_app_Llm_nError(JNIEnv * env, jclass) 
 // Mengembalikan byte UTF-8 hasil; null bila gagal (lihat nError).
 JNIEXPORT jbyteArray JNICALL Java_com_purecut_app_Llm_nRun(JNIEnv * env, jclass, jbyteArray img, jstring jprompt, jint maxTok, jfloat temp, jboolean json) {
     g_err.clear();
+    g_lastlog.clear();
     g_cancel = false;
     if (!g_ctx || !g_mtmd) { g_err = "Model belum dimuat"; return nullptr; }
     std::string prompt = jstr(env, jprompt);
@@ -104,8 +111,9 @@ JNIEXPORT jbyteArray JNICALL Java_com_purecut_app_Llm_nRun(JNIEnv * env, jclass,
         if (!bmp) { g_err = "Gambar tidak bisa dibaca"; return nullptr; }
     }
 
-    mtmd_input_text text;
+    mtmd_input_text text{};
     text.text = prompt.c_str();
+    text.text_len = prompt.size();
     text.add_special = false;
     text.parse_special = true;
 
@@ -113,13 +121,13 @@ JNIEXPORT jbyteArray JNICALL Java_com_purecut_app_Llm_nRun(JNIEnv * env, jclass,
     const mtmd_bitmap * bms[1] = { bmp };
     int32_t r = mtmd_tokenize(g_mtmd, chunks, &text, bmp ? bms : nullptr, bmp ? 1 : 0);
     if (bmp) mtmd_bitmap_free(bmp);
-    if (r != 0) { mtmd_input_chunks_free(chunks); g_err = "Gagal memproses prompt (kode " + std::to_string(r) + ")"; return nullptr; }
+    if (r != 0) { mtmd_input_chunks_free(chunks); g_err = "Gagal memproses prompt (kode " + std::to_string(r) + "): " + g_lastlog; return nullptr; }
 
     llama_pos n_past = 0;
     r = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, g_batch, true, &n_past);
     size_t n_in = mtmd_helper_get_n_tokens(chunks);
     mtmd_input_chunks_free(chunks);
-    if (r != 0) { g_err = "Gagal menganalisis gambar (kode " + std::to_string(r) + ")"; return nullptr; }
+    if (r != 0) { g_err = "Gagal menganalisis gambar (kode " + std::to_string(r) + "): " + g_lastlog; return nullptr; }
     if ((int) n_in + maxTok > (int) llama_n_ctx(g_ctx)) maxTok = (int) llama_n_ctx(g_ctx) - (int) n_in - 8;
     if (maxTok < 16) { g_err = "Konteks penuh"; return nullptr; }
 
