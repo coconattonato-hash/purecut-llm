@@ -1,1 +1,165 @@
+name: Build libpurecutsd
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ambil stable-diffusion.cpp
+        run: |
+          mkdir -p cpp
+          git clone --depth 1 --branch master-1071-cfdf3cf https://github.com/leejet/stable-diffusion.cpp cpp/stable-diffusion.cpp
+          git -C cpp/stable-diffusion.cpp submodule update --init --depth 1 ggml
+      - name: Tulis file build
+        run: |
+          cat > cpp/CMakeLists.txt <<'EOF_CMAKE'
+          cmake_minimum_required(VERSION 3.10)
+          project(purecutsd C CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+          set(SD_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+          set(SD_WEBP OFF CACHE BOOL "" FORCE)
+          set(SD_WEBM OFF CACHE BOOL "" FORCE)
+          set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+          set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+          add_subdirectory(stable-diffusion.cpp ${CMAKE_CURRENT_BINARY_DIR}/sd EXCLUDE_FROM_ALL)
+          add_library(purecutsd SHARED sd_jni.cpp)
+          target_include_directories(purecutsd PRIVATE stable-diffusion.cpp/include ${JNI_COMPAT})
+          target_link_libraries(purecutsd stable-diffusion)
+          if (ANDROID)
+            target_link_libraries(purecutsd android log)
+          endif()
+          EOF_CMAKE
+          cat > cpp/sd_jni.cpp <<'EOF_CPP'
+          #include <jni.h>
+          #include <string>
+          #include <mutex>
+          #include <vector>
+          #include <cstring>
+          #include "stable-diffusion.h"
+          #ifdef __ANDROID__
+          #include <android/log.h>
+          #endif
 
+          static sd_ctx_t* g_ctx = nullptr;
+          static std::string g_err, g_log;
+          static std::mutex g_mu;
+
+          static void log_cb(enum sd_log_level_t lv, const char* t, void*) {
+              if (lv >= SD_LOG_WARN && t) {
+                  g_log += t;
+                  if (g_log.size() > 600) g_log.erase(0, g_log.size() - 600);
+              }
+          #ifdef __ANDROID__
+              if (t) __android_log_print(lv >= SD_LOG_ERROR ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO, "purecutsd", "%s", t);
+          #endif
+          }
+
+          static std::string S(JNIEnv* e, jstring s) {
+              if (!s) return "";
+              const char* c = e->GetStringUTFChars(s, nullptr);
+              std::string r = c ? c : "";
+              if (c) e->ReleaseStringUTFChars(s, c);
+              return r;
+          }
+
+          extern "C" {
+
+          JNIEXPORT jstring JNICALL Java_com_purecut_app_Sd_nLoad(JNIEnv* e, jclass, jstring model, jint threads) {
+              std::lock_guard<std::mutex> lk(g_mu);
+              if (g_ctx) { free_sd_ctx(g_ctx); g_ctx = nullptr; }
+              g_err.clear(); g_log.clear();
+              sd_set_log_callback(log_cb, nullptr);
+              std::string m = S(e, model);
+              sd_ctx_params_t p;
+              sd_ctx_params_init(&p);
+              p.model_path = m.c_str();
+              p.n_threads = threads > 0 ? threads : 4;
+              p.enable_mmap = true;
+              g_ctx = new_sd_ctx(&p);
+              if (!g_ctx) {
+                  g_err = "Gagal memuat model gambar. " + g_log;
+                  return e->NewStringUTF(g_err.c_str());
+              }
+              return e->NewStringUTF("");
+          }
+
+          JNIEXPORT void JNICALL Java_com_purecut_app_Sd_nFree(JNIEnv*, jclass) {
+              std::lock_guard<std::mutex> lk(g_mu);
+              if (g_ctx) { free_sd_ctx(g_ctx); g_ctx = nullptr; }
+          }
+
+          JNIEXPORT void JNICALL Java_com_purecut_app_Sd_nCancel(JNIEnv*, jclass) {
+              sd_ctx_t* c = g_ctx;
+              if (c) sd_cancel_generation(c, SD_CANCEL_ALL);
+          }
+
+          JNIEXPORT jboolean JNICALL Java_com_purecut_app_Sd_nLoaded(JNIEnv*, jclass) { return g_ctx != nullptr; }
+
+          JNIEXPORT jstring JNICALL Java_com_purecut_app_Sd_nError(JNIEnv* e, jclass) { return e->NewStringUTF(g_err.c_str()); }
+
+          /* Hasil: 8 byte header (lebar, tinggi, int32 little-endian) + RGB. null bila gagal/dibatalkan (lihat nError). */
+          JNIEXPORT jbyteArray JNICALL Java_com_purecut_app_Sd_nGen(JNIEnv* e, jclass, jstring prompt, jstring neg, jint w, jint h,
+                                                                   jint steps, jfloat cfg, jlong seed) {
+              std::lock_guard<std::mutex> lk(g_mu);
+              g_err.clear(); g_log.clear();
+              if (!g_ctx) { g_err = "Model gambar belum dimuat"; return nullptr; }
+              std::string pr = S(e, prompt), ng = S(e, neg);
+              sd_cancel_generation(g_ctx, SD_CANCEL_RESET);
+              sd_img_gen_params_t gp;
+              sd_img_gen_params_init(&gp);
+              gp.prompt = pr.c_str();
+              gp.negative_prompt = ng.c_str();
+              gp.width = w;
+              gp.height = h;
+              gp.seed = seed;
+              gp.batch_count = 1;
+              gp.sample_params.sample_steps = steps;
+              gp.sample_params.guidance.txt_cfg = cfg;
+              gp.sample_params.sample_method = EULER_A_SAMPLE_METHOD;
+              sd_image_generation_result_t* res = nullptr;
+              bool ok = generate_image(g_ctx, &gp, &res);
+              if (!ok || !res || res->count < 1 || !res->items[0].image.data) {
+                  g_err = g_log.empty() ? "Pembuatan gambar gagal" : g_log;
+                  if (res) free_sd_image_generation_result(res);
+                  return nullptr;
+              }
+              const sd_image_t& im = res->items[0].image;
+              size_t n = (size_t)im.width * im.height;
+              std::vector<jbyte> out(8 + n * 3);
+              int32_t hw[2] = {(int32_t)im.width, (int32_t)im.height};
+              memcpy(out.data(), hw, 8);
+              for (size_t i = 0; i < n; i++)
+                  for (int c = 0; c < 3; c++)
+                      out[8 + i * 3 + c] = (jbyte)im.data[i * im.channel + (im.channel >= 3 ? c : 0)];
+              free_sd_image_generation_result(res);
+              jbyteArray r = e->NewByteArray((jsize)out.size());
+              e->SetByteArrayRegion(r, 0, (jsize)out.size(), out.data());
+              return r;
+          }
+
+          }
+          EOF_CPP
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+      - name: Build
+        run: |
+          cmake -S cpp -B out \
+            -DCMAKE_TOOLCHAIN_FILE=${{ steps.ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static \
+            -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+            -DCMAKE_BUILD_TYPE=Release -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod
+          cmake --build out --target purecutsd -j4
+          mkdir -p dist
+          cp out/libpurecutsd.so dist/
+          ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip dist/libpurecutsd.so
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libpurecutsd-arm64
+          path: dist/libpurecutsd.so
+          
